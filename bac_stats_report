@@ -1,0 +1,1863 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+bac_stats_report.py
+====================
+
+Outil en ligne de commande qui lit les deux exports CSV Cyclades du baccalauréat
+(« Session normale 1er groupe » et « Session normale 2nd groupe ») et produit
+un rapport statistique au format PDF (via ReportLab) :
+
+  - une page « Établissement »
+  - une page par série (Générale, STI2D, ST2S, STMG)
+  - une page par spécialité de la série Générale
+
+Usage
+-----
+    python bac_stats_report.py GROUPE1.csv GROUPE2.csv -o rapport.pdf
+    python bac_stats_report.py GROUPE1.csv GROUPE2.csv -o rapport.pdf --session "2026"
+    python bac_stats_report.py GROUPE1.csv GROUPE2.csv -o rapport.pdf --etablissement "Lycée X"
+
+Voir --help pour toutes les options. Le nom de l'établissement est détecté
+automatiquement dans le CSV (un seul établissement par export Cyclades) ;
+--etablissement permet de le forcer si besoin.
+
+Format d'entrée attendu
+------------------------
+Les deux fichiers sont des exports Cyclades tels quels (avec le bloc de
+« Critères de recherche » en tête, séparateur tabulation, notes en virgule
+décimale). Le script retrouve automatiquement la ligne d'en-tête (celle qui
+commence par « Qualification présentée »).
+
+Règle d'appartenance à une spécialité (Générale)
+-------------------------------------------------
+Un élève est considéré comme inscrit à une spécialité s'il a une note à
+l'épreuve ÉCRITE ponctuelle de cette spécialité (hors contrôle continu).
+Pour les spécialités qui comportent un écrit + une partie pratique (SVT,
+Physique-Chimie, etc.), c'est la présence de la note d'écrit qui fait foi ;
+la note reportée dans les statistiques reste la note composite officielle
+(écrit + pratique) quand elle existe.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import itertools
+import re
+import statistics
+import sys
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+from xml.sax.saxutils import escape as xml_escape
+
+# --------------------------------------------------------------------------
+# 1. Lecture robuste des CSV Cyclades
+# --------------------------------------------------------------------------
+
+ENCODINGS_TO_TRY = ("utf-8-sig", "cp1252", "latin-1")
+HEADER_MARKER = "Qualification présentée"
+
+NON_NOTE_TOKENS = {
+    "", "ABS", "ABSENT", "ABSENTE", "DISP", "DISPENSE", "DISPENSÉ", "DISPENSÉE",
+    "N.NOT", "NN", "N/A", "NC", "NON NOTE", "NON NOTÉ", "-","AB"
+}
+
+ID_COLUMNS = [
+    "Qualification présentée", "Code Etablissement", "Libellé Etablissement",
+    "Commune Etablissement", "Division de classe", "Catégorie candidat",
+    "Numéro Candidat", "INE", "Nom candidat", "Prénom candidat",
+    "Date de naissance", "Résultat", "Points Jury",
+]
+
+MODE_KEYWORDS = {
+    "Ponctuel",
+    "Contrôle continu (livret)",
+    "Contrôle en Cours de Formation",
+}
+
+SUBCOMPONENT_HINTS = ("écrit", "oral", "pratique")
+
+
+def strip_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+GRAYSCALE_LIGHTEN = 0.72  # 0 = luminance brute, 1 = blanc : mélange vers le blanc
+GRAYSCALE_LIGHTEN_STANDARD = 0.0  # conversion « brute », pour tout ce qui n'est pas un graphique
+
+
+def to_grayscale_hex(hex_color: str, lighten: float = GRAYSCALE_LIGHTEN) -> str:
+    """Convertit une couleur #rrggbb en gris (luminance perçue, pondération ITU-R
+    BT.601), puis éclaircit le résultat vers le blanc. Une conversion en luminance
+    brute donne des aplats moyens à foncés (les couleurs vives comme le rouge/violet
+    tombent autour de 90-100/255) qui, cumulés aux hachures et aux contours noirs,
+    ressortent très chargés en encre sur une imprimante laser monochrome — les
+    hachures suffisent à distinguer les catégories, l'aplat n'a pas besoin d'être
+    sombre. Cet éclaircissement supplémentaire n'a de sens que pour les graphiques
+    (hachurés) : le reste du document (en-têtes de tableau, accents, filets) garde
+    une conversion standard (lighten=GRAYSCALE_LIGHTEN_STANDARD, cf. build_pdf.theme)."""
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    gray = 0.299 * r + 0.587 * g + 0.114 * b
+    gray = gray + (255 - gray) * lighten
+    gray = round(min(255, max(0, gray)))
+    return f"#{gray:02x}{gray:02x}{gray:02x}"
+
+
+def detect_encoding_and_read(path: Path) -> str:
+    raw = path.read_bytes()
+    for enc in ENCODINGS_TO_TRY:
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def load_cyclades_csv(path: Path) -> tuple[list[str], list[list[str]]]:
+    """Retourne (en-têtes, lignes de données) en ignorant le bloc de critères."""
+    text = detect_encoding_and_read(path)
+    lines = text.splitlines()
+
+    header_idx = None
+    for i, line in enumerate(lines):
+        if line.strip().strip('"').startswith(HEADER_MARKER):
+            header_idx = i
+            break
+    if header_idx is None:
+        raise ValueError(
+            f"Impossible de trouver la ligne d'en-tête (« {HEADER_MARKER} ») dans {path}. "
+            "Le fichier n'a pas le format d'export Cyclades attendu."
+        )
+
+    header_line = lines[header_idx]
+    delimiter = max((",", ";", "\t"), key=header_line.count)
+
+    reader = csv.reader(lines[header_idx:], delimiter=delimiter)
+    rows = [r for r in reader if any(cell.strip() for cell in r)]
+    if not rows:
+        raise ValueError(f"Aucune donnée exploitable dans {path}")
+
+    headers = [h.strip() for h in rows[0]]
+    data = rows[1:]
+    data = [r + [""] * (len(headers) - len(r)) if len(r) < len(headers) else r[: len(headers)] for r in data]
+    return headers, data
+
+
+GROUPES_HEADER_MARKER = "Numéro national"
+
+
+def load_groupes_csv(path: Path) -> tuple[list[str], list[list[str]]]:
+    """Charge le fichier optionnel de groupes-élèves (export établissement distinct
+    des fichiers Cyclades) : une ligne par élève, colonnes dont « Numéro national »
+    (INE) et « spé A » / « spé B » (groupe de spécialité, ex. "TspeA_HLP")."""
+    text = detect_encoding_and_read(path)
+    lines = text.splitlines()
+
+    header_idx = None
+    for i, line in enumerate(lines):
+        if GROUPES_HEADER_MARKER in line:
+            header_idx = i
+            break
+    if header_idx is None:
+        raise ValueError(
+            f"Impossible de trouver la ligne d'en-tête (« {GROUPES_HEADER_MARKER} ») dans {path}."
+        )
+
+    header_line = lines[header_idx]
+    delimiter = max((",", ";", "\t"), key=header_line.count)
+
+    reader = csv.reader(lines[header_idx:], delimiter=delimiter)
+    rows = [r for r in reader if any(cell.strip() for cell in r)]
+    if not rows:
+        raise ValueError(f"Aucune donnée exploitable dans {path}")
+
+    headers = [h.strip() for h in rows[0]]
+    data = rows[1:]
+    data = [r + [""] * (len(headers) - len(r)) if len(r) < len(headers) else r[: len(headers)] for r in data]
+    return headers, data
+
+
+def detect_etablissement(headers: list[str], rows: list[list[str]]) -> Optional[str]:
+    """Lit le nom de l'établissement directement dans le CSV (colonne « Libellé
+    Etablissement »). Les exports Cyclades ne contiennent qu'un seul établissement
+    par fichier, donc la première valeur non vide suffit."""
+    idx = {h: i for i, h in enumerate(headers)}
+    i = idx.get("Libellé Etablissement")
+    if i is None:
+        return None
+    for row in rows:
+        if i < len(row) and row[i].strip():
+            return row[i].strip()
+    return None
+
+
+# --------------------------------------------------------------------------
+# 2. Interprétation des colonnes d'épreuves / spécialités
+# --------------------------------------------------------------------------
+
+@dataclass
+class ColumnInfo:
+    index: int
+    header: str
+    code: str
+    label: str
+    mode: str
+    is_specialite: bool
+    is_subcomponent: bool
+
+
+def parse_column_header(idx: int, header: str) -> ColumnInfo:
+    parts = [p.strip() for p in header.split(" - ")]
+    code = parts[0] if parts else header
+    rest = parts[2:] if len(parts) > 2 else []
+
+    mode = ""
+    label_parts = rest
+    if rest and rest[-1] in MODE_KEYWORDS:
+        mode = rest[-1]
+        label_parts = rest[:-1]
+    label = " - ".join(label_parts).strip()
+
+    label_noaccent = strip_accents(label).lower()
+    is_specialite = "specialite" in label_noaccent or "spécialité" in label.lower()
+    is_subcomponent = any(hint in label_noaccent for hint in SUBCOMPONENT_HINTS)
+
+    return ColumnInfo(
+        index=idx, header=header, code=code, label=label or header,
+        mode=mode, is_specialite=is_specialite, is_subcomponent=is_subcomponent,
+    )
+
+
+def clean_subject_label(label: str) -> str:
+    lbl = re.sub(r"^Spécialité\s*:\s*", "", label, flags=re.IGNORECASE)
+    lbl = re.sub(r"\s+écrit\s*$", "", lbl, flags=re.IGNORECASE)
+    return lbl.strip()
+
+
+def parse_grade(raw: str) -> Optional[float]:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if s.upper() in NON_NOTE_TOKENS:
+        return None
+    s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def code_root(code: str) -> str:
+    """T012A -> T012 ; T012 -> T012."""
+    m = re.match(r"^([A-Za-z]+\d+)[A-Za-z]?$", code)
+    return m.group(1) if m else code
+
+
+def normalize_topic_label(label: str) -> str:
+    """Retire le marqueur de sous-composante (écrit/oral/pratique) du libellé pour
+    obtenir une clé de regroupement identique entre la colonne composite et ses
+    sous-composantes, SANS toucher au reste du libellé (notamment la langue ou la
+    discipline en fin de libellé, ex. "- Anglais", "- Cinéma audiovisuel")."""
+    return re.sub(r"\s+(écrit|oral|pratique)\b", "", label, flags=re.IGNORECASE).strip()
+
+
+def build_specialty_registry(headers: list[str]) -> list[dict]:
+    """Regroupe les colonnes de spécialité PONCTUELLES (hors contrôle continu) par
+    (code racine, sujet), et identifie la colonne composite et la colonne d'écrit.
+
+    Important : Cyclades réutilise le même code (ex. T015, T005) pour plusieurs
+    spécialités distinctes qui partagent la même épreuve-type mais pas le même
+    sujet (LLCE Anglais vs Anglais Monde Contemporain ; Arts plastiques vs Cinéma
+    audiovisuel...). Grouper par code seul fusionnerait ces spécialités à tort :
+    on groupe donc par (code racine, libellé normalisé sans écrit/oral/pratique).
+
+    Règle d'appartenance : un candidat est inscrit à la spécialité s'il a une
+    note à la colonne d'écrit (ou à la colonne composite si l'épreuve n'a pas
+    de découpage écrit/pratique/oral)."""
+    cols = [parse_column_header(i, h) for i, h in enumerate(headers)]
+    ponctuel_spec_cols = [
+        c for c in cols
+        if c.is_specialite and c.mode == "Ponctuel" and c.header not in ID_COLUMNS
+    ]
+
+    groups: dict[tuple[str, str], list[ColumnInfo]] = defaultdict(list)
+    for c in ponctuel_spec_cols:
+        # Clé de regroupement insensible à la casse/accents : Cyclades n'est pas
+        # toujours cohérent entre la colonne composite et ses sous-composantes
+        # (ex. "Physique-Chimie" vs "Physique-chimie écrit").
+        topic_key = strip_accents(normalize_topic_label(c.label)).lower()
+        key = (code_root(c.code), topic_key)
+        groups[key].append(c)
+
+    registry = []
+    for (root, _topic), members in groups.items():
+        composite = next((m for m in members if m.code == root), None)
+        ecrit = next((m for m in members if "ecrit" in strip_accents(m.label).lower()), None)
+        if composite is None:
+            composite = sorted(members, key=lambda m: m.index)[0]
+        label = clean_subject_label(composite.label)
+        registry.append({
+            "label": label,
+            "composite_idx": composite.index,
+            "ecrit_idx": ecrit.index if ecrit else None,
+        })
+    return registry
+
+
+def extract_specialty_notes(registry: list[dict], row: list[str]) -> dict[str, float]:
+    notes: dict[str, float] = {}
+    for spec in registry:
+        ref_idx = spec["ecrit_idx"] if spec["ecrit_idx"] is not None else spec["composite_idx"]
+        ref_val = row[ref_idx] if ref_idx < len(row) else ""
+        ref_note = parse_grade(ref_val)
+        if ref_note is None:
+            continue  # pas de note à l'écrit ponctuel -> élève non inscrit à cette spécialité
+        comp_val = row[spec["composite_idx"]] if spec["composite_idx"] < len(row) else ""
+        comp_note = parse_grade(comp_val)
+        notes[spec["label"]] = comp_note if comp_note is not None else ref_note
+    return notes
+
+
+def find_ponctuel_column_index(headers: list[str], label_match: str) -> Optional[int]:
+    """Retrouve l'indice de la colonne « Ponctuel » (hors spécialité, ex. « Philosophie »)
+    dont le libellé correspond (accents/casse ignorés) à label_match."""
+    target = strip_accents(label_match).lower()
+    for i, h in enumerate(headers):
+        c = parse_column_header(i, h)
+        if c.mode == "Ponctuel" and strip_accents(c.label).lower() == target:
+            return i
+    return None
+
+
+# --------------------------------------------------------------------------
+# 3. Classification des résultats (valeurs réelles Cyclades)
+# --------------------------------------------------------------------------
+
+RESULT_ORDER = ["Admis", "Passe le second groupe", "Refusé", "Sans décision finale", "Autre"]
+RESULT_COLORS = {
+    "Admis": "#16a34a",
+    "Passe le second groupe": "#f59e0b",
+    "Refusé": "#dc2626",
+    "Sans décision finale": "#9ca3af",
+    "Autre": "#6b7280",
+    "Non renseigné": "#6b7280",
+}
+
+MENTION_ORDER = ["Sans mention", "Assez Bien", "Bien", "Très Bien", "Très Bien avec félicitations"]
+MENTION_COLORS = {
+    "Sans mention": "#93c5fd",
+    "Assez Bien": "#60a5fa",
+    "Bien": "#3b82f6",
+    "Très Bien": "#7c3aed",
+    "Très Bien avec félicitations": "#b45309",
+}
+
+# Répartition combinée « résultat final (après 2nd groupe) » utilisée sur les pages
+# spécialité : les admis sont détaillés par mention, les non-admis restent groupés
+# par catégorie de résultat (Refusé, Sans décision finale, etc.).
+SPEC_FINAL_ORDER = [l for l in RESULT_ORDER if l != "Admis"] + MENTION_ORDER
+SPEC_FINAL_COLORS = {**RESULT_COLORS, **MENTION_COLORS}
+
+SERIE_GENERALE = "Baccalauréat général"
+SERIE_STI2D = "Sciences et technologies de l'industrie et du développement durable"
+SERIE_ST2S = "Sciences et technologies de la santé et du social"
+SERIE_STMG = "Sciences et technologies du management et de la gestion"
+
+SERIES_ORDER = [SERIE_GENERALE, SERIE_STI2D, SERIE_ST2S, SERIE_STMG]
+
+# Libellés courts utilisés dans les tableaux compacts (évite le débordement de colonne
+# avec les intitulés complets des séries technologiques).
+SERIE_DISPLAY_SHORT = {
+    SERIE_GENERALE: "Générale",
+    SERIE_STI2D: "STI2D",
+    SERIE_ST2S: "ST2S",
+    SERIE_STMG: "STMG",
+}
+
+
+def classify_resultat(raw: str) -> str:
+    """Classe le champ « Résultat » Cyclades selon les libellés réels observés :
+    Admis[...], Passe le second groupe, Refusé, Sans Décision Finale."""
+    if not raw or not raw.strip():
+        return "Non renseigné"
+    u = strip_accents(raw).strip().upper()
+    if u.startswith("REFUSE"):
+        return "Refusé"
+    if "SECOND GROUPE" in u:
+        return "Passe le second groupe"
+    if u.startswith("SANS DECISION"):
+        return "Sans décision finale"
+    if u.startswith("ADMIS"):
+        return "Admis"
+    return "Autre"
+
+
+def classify_mention(raw: str) -> Optional[str]:
+    if classify_resultat(raw) != "Admis":
+        return None
+    u = strip_accents(raw).upper()
+    if "TRES BIEN" in u and "FELICITATION" in u:
+        return "Très Bien avec félicitations"
+    if "TRES BIEN" in u:
+        return "Très Bien"
+    if "ASSEZ BIEN" in u:
+        return "Assez Bien"
+    if re.search(r"\bBIEN\b", u):
+        return "Bien"
+    return "Sans mention"
+
+
+def has_section_europeenne(raw: str) -> bool:
+    return "SECTION EUROPEENNE" in strip_accents(raw or "").upper()
+
+
+def format_decision_finale(resultat_final: str) -> str:
+    """Libellé propre de la décision finale pour affichage (tableau récapitulatif) :
+    « Admis » est complété par la mention quand elle apporte une information."""
+    r = classify_resultat(resultat_final)
+    if r == "Admis":
+        mention = classify_mention(resultat_final)
+        return f"Admis — {mention}" if mention and mention != "Sans mention" else "Admis"
+    return r
+
+
+def match_serie(qualification: str) -> Optional[str]:
+    """Reconnaît la série à partir du libellé « Qualification présentée » Cyclades,
+    qui contient le nom complet de la série (ex. « Sciences et technologies de la
+    santé et du social ») et non un code court (ST2S/STI2D/STMG) : on renvoie donc
+    directement le libellé complet utilisé par SERIES_ORDER, quel que soit le
+    format rencontré (libellé complet ou code court, au cas où)."""
+    u = strip_accents(qualification or "").upper()
+    if "STI2D" in u or "INDUSTRIE" in u:
+        return SERIE_STI2D
+    if "ST2S" in u or "SANTE" in u:
+        return SERIE_ST2S
+    if "STMG" in u or "MANAGEMENT" in u:
+        return SERIE_STMG
+    if "GENERAL" in u:
+        return SERIE_GENERALE
+    return None
+
+
+# --------------------------------------------------------------------------
+# 4. Modèle candidat + agrégation
+# --------------------------------------------------------------------------
+
+@dataclass
+class Candidat:
+    numero: str
+    nom: str
+    prenom: str
+    classe: str
+    serie: str
+    ine: str = ""
+    resultat_g1: str = ""
+    resultat_g2: str = ""
+    points_jury_g1: Optional[float] = None
+    points_jury_g2: Optional[float] = None
+    notes_g1: dict = field(default_factory=dict)
+    notes_g2: dict = field(default_factory=dict)
+    note_philo_g1: Optional[float] = None
+    note_philo_g2: Optional[float] = None
+    note_grand_oral: Optional[float] = None
+
+    @property
+    def resultat_final(self) -> str:
+        return self.resultat_g2 or self.resultat_g1
+
+    @property
+    def a_passe_2nd_groupe(self) -> bool:
+        return bool(self.resultat_g2)
+
+    @property
+    def serie_normalisee(self) -> str:
+        return match_serie(self.serie) or "Autre"
+
+    @property
+    def points_jury_final(self) -> Optional[float]:
+        return self.points_jury_g2 if self.a_passe_2nd_groupe else self.points_jury_g1
+
+
+def build_candidats(headers: list[str], rows: list[list[str]]) -> tuple[dict[str, Candidat], list[dict]]:
+    idx = {h: i for i, h in enumerate(headers)}
+    registry = build_specialty_registry(headers)
+    philo_idx = find_ponctuel_column_index(headers, "Philosophie")
+    grand_oral_idx = find_ponctuel_column_index(headers, "Epreuve orale terminale (Grand oral)")
+
+    def get(row, name, default=""):
+        i = idx.get(name)
+        if i is None or i >= len(row):
+            return default
+        return row[i].strip()
+
+    candidats: dict[str, Candidat] = {}
+    for row in rows:
+        numero = get(row, "Numéro Candidat")
+        if not numero:
+            continue
+        c = Candidat(
+            numero=numero,
+            nom=get(row, "Nom candidat"),
+            prenom=get(row, "Prénom candidat"),
+            classe=get(row, "Division de classe"),
+            serie=get(row, "Qualification présentée"),
+            ine=get(row, "INE"),
+        )
+        c.resultat_g1 = get(row, "Résultat")
+        c.points_jury_g1 = parse_grade(get(row, "Points Jury"))
+        c.notes_g1 = extract_specialty_notes(registry, row)
+        if philo_idx is not None and philo_idx < len(row):
+            c.note_philo_g1 = parse_grade(row[philo_idx])
+        if grand_oral_idx is not None and grand_oral_idx < len(row):
+            c.note_grand_oral = parse_grade(row[grand_oral_idx])
+        candidats[numero] = c
+
+    return candidats, registry
+
+
+def merge_2nd_groupe(candidats: dict[str, Candidat], headers: list[str], rows: list[list[str]]) -> None:
+    idx = {h: i for i, h in enumerate(headers)}
+    registry = build_specialty_registry(headers)
+    philo_idx = find_ponctuel_column_index(headers, "Philosophie")
+
+    def get(row, name, default=""):
+        i = idx.get(name)
+        if i is None or i >= len(row):
+            return default
+        return row[i].strip()
+
+    for row in rows:
+        numero = get(row, "Numéro Candidat")
+        if not numero:
+            continue
+        c = candidats.get(numero)
+        if c is None:
+            c = Candidat(
+                numero=numero, nom=get(row, "Nom candidat"), prenom=get(row, "Prénom candidat"),
+                classe=get(row, "Division de classe"), serie=get(row, "Qualification présentée"),
+            )
+            candidats[numero] = c
+        c.resultat_g2 = get(row, "Résultat")
+        c.points_jury_g2 = parse_grade(get(row, "Points Jury"))
+        c.notes_g2 = extract_specialty_notes(registry, row)
+        # Philosophie (matière commune, hors spécialité) peut être repassée à l'oral
+        # de 2nd groupe : sa note figure alors dans cet export.
+        if philo_idx is not None and philo_idx < len(row):
+            c.note_philo_g2 = parse_grade(row[philo_idx])
+
+
+# --------------------------------------------------------------------------
+# 5. Calcul des statistiques
+# --------------------------------------------------------------------------
+
+def mean_median_std(values: list[float]) -> tuple[float, float, Optional[float]]:
+    m = statistics.mean(values)
+    med = statistics.median(values)
+    sd = statistics.stdev(values) if len(values) > 1 else None
+    return m, med, sd
+
+
+@dataclass
+class GroupStats:
+    label: str
+    total: int
+    resultat_counts_g1: Counter
+    resultat_counts_final: Counter
+    mention_counts: Counter
+    nb_rattrapes: int
+    nb_refuses_2nd_groupe: int
+    nb_section_europeenne: int
+
+
+@dataclass
+class SpecialiteStats:
+    matiere: str
+    effectif: int
+    moyenne: float
+    mediane: float
+    ecart_type: Optional[float]
+    min: float
+    max: float
+    valeurs: list = field(default_factory=list)
+    outcome_counts: Counter = field(default_factory=Counter)
+    groupe: Optional[str] = None  # None = agrégat de la spécialité ; sinon nom complet du groupe (ex. "TspeA_HLP")
+    serie: str = SERIE_GENERALE
+
+
+@dataclass
+class DistributionStats:
+    """Statistiques descriptives simples (utilisées pour les écarts de points jury)."""
+    label: str
+    effectif: int
+    moyenne: float
+    mediane: float
+    ecart_type: Optional[float]
+    min: float
+    max: float
+    valeurs: list = field(default_factory=list)
+
+
+@dataclass
+class Rapport:
+    etablissement: str
+    session: str
+    etablissement_stats: GroupStats
+    series_stats: dict  # str -> GroupStats
+    par_specialite: list  # SpecialiteStats, toutes séries confondues (cf. champ .serie)
+    candidats: list = field(default_factory=list)  # Candidat, tous, pour la liste finale
+    notes_2nd_groupe_delta_stats: dict = field(default_factory=dict)  # str -> Optional[DistributionStats]
+    jury_points_stats: dict = field(default_factory=dict)             # str -> Optional[DistributionStats]
+    par_specialite_groupes: list = field(default_factory=list)  # SpecialiteStats, par groupe de spé (optionnel)
+    philo_stats: dict = field(default_factory=dict)  # str -> Optional[DistributionStats] (Philosophie, hors spé)
+    grand_oral_stats: dict = field(default_factory=dict)  # str -> Optional[DistributionStats] (Grand oral, hors spé)
+    philo_stats_par_classe: dict = field(default_factory=dict)  # str (série) -> dict[str (classe), DistributionStats]
+
+
+def compute_group_stats(cands: list[Candidat], label: str) -> GroupStats:
+    total = len(cands)
+    resultat_counts_g1 = Counter(classify_resultat(c.resultat_g1) for c in cands)
+    resultat_counts_final = Counter(classify_resultat(c.resultat_final) for c in cands)
+    mention_counts = Counter()
+    for c in cands:
+        m = classify_mention(c.resultat_final)
+        if m:
+            mention_counts[m] += 1
+    nb_rattrapes = sum(
+        1 for c in cands
+        if c.a_passe_2nd_groupe
+        and classify_resultat(c.resultat_g1) == "Passe le second groupe"
+        and classify_resultat(c.resultat_g2) == "Admis"
+    )
+    nb_refuses_2nd_groupe = sum(
+        1 for c in cands
+        if c.a_passe_2nd_groupe
+        and classify_resultat(c.resultat_g1) == "Passe le second groupe"
+        and classify_resultat(c.resultat_g2) == "Refusé"
+    )
+    nb_section_eu = sum(1 for c in cands if has_section_europeenne(c.resultat_final))
+    return GroupStats(
+        label=label, total=total,
+        resultat_counts_g1=resultat_counts_g1, resultat_counts_final=resultat_counts_final,
+        mention_counts=mention_counts, nb_rattrapes=nb_rattrapes,
+        nb_refuses_2nd_groupe=nb_refuses_2nd_groupe, nb_section_europeenne=nb_section_eu,
+    )
+
+
+def compute_final_outcome_counts(cands: list[Candidat]) -> Counter:
+    """Décompte combiné résultat final / mention pour un groupe de candidats :
+    les admis sont ventilés par mention, les non-admis par catégorie de résultat
+    (Refusé, Sans décision finale, etc.) — cf. SPEC_FINAL_ORDER."""
+    counts = Counter()
+    for c in cands:
+        r = classify_resultat(c.resultat_final)
+        if r == "Admis":
+            counts[classify_mention(c.resultat_final)] += 1
+        else:
+            counts[r] += 1
+    return counts
+
+
+def compute_notes_2nd_groupe_delta_stats(cands: list[Candidat], label: str) -> Optional[DistributionStats]:
+    """Écart de note dû aux oraux de contrôle du 2nd groupe : pour chaque candidat passé
+    par le 2nd groupe, on compare, matière par matière, la note obtenue au 2nd groupe
+    (notes_g2 — l'export « 2nd groupe » ne porte une note que sur les matières effectivement
+    repassées à l'oral) à la note initiale de la même matière au 1er groupe (notes_g1).
+    Un candidat qui repasse 2 matières contribue donc 2 écarts à la distribution.
+    La Philosophie (matière commune, hors spécialité) peut aussi être repassée à
+    l'oral : son écart est inclus au même titre que les spécialités."""
+    deltas = []
+    for c in cands:
+        if not c.a_passe_2nd_groupe:
+            continue
+        for matiere, note_g2 in c.notes_g2.items():
+            note_g1 = c.notes_g1.get(matiere)
+            if note_g1 is not None:
+                deltas.append(note_g2 - note_g1)
+        if c.note_philo_g1 is not None and c.note_philo_g2 is not None:
+            deltas.append(c.note_philo_g2 - c.note_philo_g1)
+    if not deltas:
+        return None
+    m, med, sd = mean_median_std(deltas)
+    return DistributionStats(
+        label=label, effectif=len(deltas), moyenne=m, mediane=med,
+        ecart_type=sd, min=min(deltas), max=max(deltas), valeurs=deltas,
+    )
+
+
+def compute_jury_points_stats(cands: list[Candidat], label: str) -> Optional[DistributionStats]:
+    """Points jury attribués (valeur finale : 2nd groupe si présenté, sinon 1er groupe),
+    pour les candidats ayant une valeur de points jury renseignée."""
+    values = [c.points_jury_final for c in cands if c.points_jury_final is not None]
+    if not values:
+        return None
+    m, med, sd = mean_median_std(values)
+    return DistributionStats(
+        label=label, effectif=len(values), moyenne=m, mediane=med,
+        ecart_type=sd, min=min(values), max=max(values), valeurs=values,
+    )
+
+
+# --------------------------------------------------------------------------
+# 4bis. Groupes de spécialité (fichier optionnel distinct des exports Cyclades)
+# --------------------------------------------------------------------------
+
+# Le regroupement par groupe de spécialité ne s'applique qu'à la Générale, où le
+# motif "Tspe<lettre>_<abréviation>" (ex. "TspeA_HLP") est fiable. Pour les séries
+# technologiques, les codes observés (ex. "TSTMG4 GFP.2", "TSTI2D_ITEC") ne
+# distinguent pas des spécialités différentes de façon fiable — on découpe donc
+# ces séries par classe plutôt que par groupe (cf. compute_rapport).
+GENERALE_GROUP_PREFIX = "TSPE"
+
+# Abréviation (sans suffixe numérique, ex. "MATH1" -> "MATH") -> indices à
+# chercher (accents/casse ignorés) dans le libellé de spécialité Cyclades pour
+# l'identifier. "AMC" (Anglais monde contemporain) est vérifié avant "LLCE"
+# (Anglais, sans "monde contemporain") puisque Cyclades réutilise le même code
+# pour ces deux spécialités.
+SPE_ABBREV_HINTS = {
+    "HLP": ["humanites"],
+    "MATH": ["mathemat"],
+    "PHYCH": ["physique-chimie", "physique chimie"],
+    "SES": ["sciences economiques et sociales"],
+    "SVT": ["sciences de la vie et de la terre"],
+    "HGGSP": ["histoire-geographie", "histoire geographie", "geopolitique"],
+    "AMC": ["monde contemporain"],
+    "NSI": ["numerique et sciences informatiques"],
+    "CAV": ["cinema audiovisuel"],
+    "ARTSPLA": ["arts plastiques"],
+    "LLCE": ["anglais"],
+}
+
+
+def parse_groupe_spe(raw: str) -> Optional[tuple[str, str]]:
+    """Reconnaît un groupe de spécialité de Terminale Générale ("Tspe<lettre>_
+    <abréviation>", ex. "TspeA_MATH1") dans une valeur brute des colonnes spé A /
+    spé B, et renvoie (série, abréviation) si c'en est un (sinon None)."""
+    u = raw.strip()
+    if not u or not u.upper().startswith(GENERALE_GROUP_PREFIX):
+        return None
+    abbrev = (u.split("_")[-1] if "_" in u else u[len(GENERALE_GROUP_PREFIX):]).strip()
+    return (SERIE_GENERALE, abbrev) if abbrev else None
+
+
+def match_specialite_abbrev(abbrev: str, matiere_keys: list[str]) -> Optional[str]:
+    """Retrouve, parmi les libellés de spécialité déjà identifiés dans ce rapport
+    (matiere_keys), celui que désigne une abréviation de groupe (ex. "HLP",
+    "MATH1", "AMC2", "GFACCPE"). Renvoie None si l'abréviation n'est pas reconnue
+    ou ne correspond à aucun libellé du rapport."""
+    abbrev_root = re.sub(r"\d+$", "", abbrev).strip().upper()
+    hints = SPE_ABBREV_HINTS.get(abbrev_root)
+    if not hints:
+        return None
+    for matiere in matiere_keys:
+        norm = strip_accents(matiere).lower()
+        if abbrev_root == "LLCE" and "monde contemporain" in norm:
+            continue  # cette variante est réservée à AMC
+        if any(hint in norm for hint in hints):
+            return matiere
+    return None
+
+
+def build_groupes_mapping(
+    headers: list[str], rows: list[list[str]], matiere_keys: list[str],
+) -> tuple[dict[str, dict[str, str]], set[str]]:
+    """Construit, à partir du fichier optionnel de groupes-élèves, l'association
+    INE -> {libellé de spécialité: nom complet du groupe} en ne retenant que les
+    groupes de spécialité de Terminale Générale ("Tspe..."). Renvoie aussi
+    l'ensemble des abréviations rencontrées mais non reconnues (pour avertissement)."""
+    idx = {h: i for i, h in enumerate(headers)}
+    ine_idx = idx.get(GROUPES_HEADER_MARKER)
+    spe_cols = [idx[h] for h in ("spé A", "spé B") if h in idx]
+
+    mapping: dict[str, dict[str, str]] = {}
+    unmatched: set[str] = set()
+    if ine_idx is None or not spe_cols:
+        return mapping, unmatched
+
+    for row in rows:
+        if ine_idx >= len(row):
+            continue
+        ine = row[ine_idx].strip()
+        if not ine:
+            continue
+        for ci in spe_cols:
+            if ci >= len(row):
+                continue
+            raw = row[ci].strip()
+            if not raw:
+                continue
+            parsed = parse_groupe_spe(raw)
+            if parsed is None:
+                continue
+            _serie, abbrev = parsed
+            matiere = match_specialite_abbrev(abbrev, matiere_keys)
+            if matiere is None:
+                unmatched.add(abbrev)
+                continue
+            mapping.setdefault(ine, {})[matiere] = raw
+    return mapping, unmatched
+
+
+def build_specialite_stats(matiere: str, cands: list[Candidat], values: list[float],
+                            serie: str, groupe: Optional[str] = None) -> SpecialiteStats:
+    m, med, sd = mean_median_std(values)
+    return SpecialiteStats(
+        matiere=matiere, effectif=len(values), moyenne=m, mediane=med,
+        ecart_type=sd, min=min(values), max=max(values), valeurs=values,
+        outcome_counts=compute_final_outcome_counts(cands), groupe=groupe, serie=serie,
+    )
+
+
+def compute_rapport(candidats: dict[str, Candidat], etablissement: str, session: str,
+                     groupes_raw: Optional[tuple[list[str], list[list[str]]]] = None) -> Rapport:
+    cands = list(candidats.values())
+    etab_stats = compute_group_stats(cands, "Établissement")
+
+    series_stats = {}
+    series_cands = {}
+    for serie_name in SERIES_ORDER:
+        subset = [c for c in cands if c.serie_normalisee == serie_name]
+        series_stats[serie_name] = compute_group_stats(subset, serie_name)
+        series_cands[serie_name] = subset
+
+    autres = [c for c in cands if c.serie_normalisee == "Autre"]
+    if autres:
+        series_stats["Autre"] = compute_group_stats(autres, "Autre / série non identifiée")
+        series_cands["Autre"] = autres
+        print(
+            f"  Avertissement : {len(autres)} candidat(s) avec une qualification non reconnue "
+            f"(ni Générale, STI2D, ST2S, STMG) : "
+            f"{sorted({c.serie for c in autres})}",
+            file=sys.stderr,
+        )
+
+    # Statistiques matières communes hors spécialité (Philosophie, Grand oral) :
+    # toutes séries confondues puis par série, pour les pages dédiées.
+    def build_note_stats(cands_subset: list[Candidat], label: str, note_getter) -> Optional[DistributionStats]:
+        values = [note_getter(c) for c in cands_subset if note_getter(c) is not None]
+        if not values:
+            return None
+        m, med, sd = mean_median_std(values)
+        return DistributionStats(
+            label=label, effectif=len(values), moyenne=m, mediane=med,
+            ecart_type=sd, min=min(values), max=max(values), valeurs=values,
+        )
+
+    def build_stats_par_serie(note_getter) -> dict[str, Optional[DistributionStats]]:
+        stats = {"Établissement": build_note_stats(cands, "Établissement", note_getter)}
+        for serie_name in SERIES_ORDER:
+            stats[serie_name] = build_note_stats(series_cands.get(serie_name, []), serie_name, note_getter)
+        return stats
+
+    def build_stats_par_serie_et_classe(note_getter) -> dict[str, dict[str, DistributionStats]]:
+        """Découpage supplémentaire par classe (division) au sein de chaque série,
+        pour les pages qui veulent aller plus loin que le seul niveau série."""
+        result: dict[str, dict[str, DistributionStats]] = {}
+        for serie_name in SERIES_ORDER:
+            cands_par_classe: dict[str, list] = defaultdict(list)
+            for c in series_cands.get(serie_name, []):
+                if note_getter(c) is not None:
+                    cands_par_classe[c.classe].append(c)
+            result[serie_name] = {
+                classe_name: build_note_stats(subset, classe_name, note_getter)
+                for classe_name, subset in sorted(cands_par_classe.items())
+            }
+        return result
+
+    philo_stats = build_stats_par_serie(lambda c: c.note_philo_g1)
+    grand_oral_stats = build_stats_par_serie(lambda c: c.note_grand_oral)
+    philo_stats_par_classe = build_stats_par_serie_et_classe(lambda c: c.note_philo_g1)
+
+    # Statistiques par spécialité, pour chaque série (Générale + technologiques) :
+    # une spécialité est identifiée par la présence d'une note à l'écrit ponctuel
+    # (cf. extract_specialty_notes) ; le registre des colonnes est global au
+    # fichier donc un libellé de matière donné n'appartient qu'à une seule série.
+    par_specialite = []
+    all_notes_par_matiere: dict[str, list] = {}
+    all_candidats_par_matiere: dict[str, list] = {}
+    matiere_serie: dict[str, str] = {}
+    for serie_name in SERIES_ORDER:
+        serie_cands = series_cands.get(serie_name, [])
+        notes_par_matiere: dict[str, list] = defaultdict(list)
+        candidats_par_matiere: dict[str, list] = defaultdict(list)
+        for c in serie_cands:
+            for matiere, note in c.notes_g1.items():
+                notes_par_matiere[matiere].append(note)
+                candidats_par_matiere[matiere].append(c)
+        for matiere, values in sorted(notes_par_matiere.items()):
+            if not values:
+                continue
+            par_specialite.append(
+                build_specialite_stats(matiere, candidats_par_matiere[matiere], values, serie=serie_name)
+            )
+            matiere_serie[matiere] = serie_name
+            all_notes_par_matiere[matiere] = values
+            all_candidats_par_matiere[matiere] = candidats_par_matiere[matiere]
+    par_specialite.sort(key=lambda s: (SERIES_ORDER.index(s.serie), strip_accents(s.matiere).lower()))
+
+    par_specialite_groupes = []
+    if groupes_raw is not None:
+        headers_g, rows_g = groupes_raw
+        matiere_keys_generale = [m_ for m_, s_ in matiere_serie.items() if s_ == SERIE_GENERALE]
+        groupes_mapping, unmatched = build_groupes_mapping(headers_g, rows_g, matiere_keys_generale)
+        if unmatched:
+            print(
+                "  Avertissement : abréviations de groupe de spécialité (Générale) non reconnues "
+                f"(ignorées) : {sorted(unmatched)}",
+                file=sys.stderr,
+            )
+        non_rattaches_par_matiere: dict[str, list] = defaultdict(list)
+        for matiere, values in all_notes_par_matiere.items():
+            cands_m = all_candidats_par_matiere[matiere]
+            serie_m = matiere_serie[matiere]
+            by_groupe: dict[str, list] = defaultdict(list)
+            cands_by_groupe: dict[str, list] = defaultdict(list)
+            if serie_m == SERIE_GENERALE:
+                # Générale : regroupement par groupe de spécialité (fichier --groupes,
+                # motif "Tspe<lettre>_<abréviation>").
+                for c, note in zip(cands_m, values):
+                    g = groupes_mapping.get(c.ine, {}).get(matiere)
+                    if g:
+                        by_groupe[g].append(note)
+                        cands_by_groupe[g].append(c)
+                    else:
+                        non_rattaches_par_matiere[matiere].append(c)
+            else:
+                # Séries technologiques : le regroupement par groupe de spé n'est pas
+                # fiable (codes observés type "TSTMG4 GFP.2", "TSTI2D_ITEC" qui ne
+                # distinguent pas des spécialités différentes) ; on découpe par classe.
+                for c, note in zip(cands_m, values):
+                    by_groupe[c.classe].append(note)
+                    cands_by_groupe[c.classe].append(c)
+            if len(by_groupe) > 1:
+                for i, (g, vals) in enumerate(sorted(by_groupe.items()), start=1):
+                    # Générale : libellé générique "SPE1"/"SPE2" (le nom de groupe brut
+                    # "TspeA_..."/"TspeB_..." n'apporte rien de plus à l'affichage).
+                    # Technologiques : g est déjà le nom de classe, on le garde tel quel.
+                    label = f"SPE{i}" if serie_m == SERIE_GENERALE else g
+                    par_specialite_groupes.append(
+                        build_specialite_stats(matiere, cands_by_groupe[g], vals, serie=serie_m, groupe=label)
+                    )
+        par_specialite_groupes.sort(
+            key=lambda s: (SERIES_ORDER.index(s.serie), strip_accents(s.matiere).lower(), s.groupe)
+        )
+
+        # Vérification : la somme des effectifs par groupe doit retomber sur
+        # l'effectif total de la spécialité (sinon, des candidats n'ont pas été
+        # rattachés à un groupe — INE absent du fichier --groupes, ou abréviation
+        # de groupe non reconnue pour la Générale).
+        groupes_par_matiere: dict[str, list] = defaultdict(list)
+        for g in par_specialite_groupes:
+            groupes_par_matiere[g.matiere].append(g)
+        for spec in par_specialite:
+            groupes_de_la_spe = groupes_par_matiere.get(spec.matiere)
+            if not groupes_de_la_spe:
+                continue
+            total_groupes = sum(g.effectif for g in groupes_de_la_spe)
+            if total_groupes != spec.effectif:
+                manquants = non_rattaches_par_matiere.get(spec.matiere, [])
+                detail = ", ".join(f"{c.nom} {c.prenom} (n°{c.numero})" for c in manquants[:10])
+                if len(manquants) > 10:
+                    detail += ", ..."
+                print(
+                    f"  Avertissement : « {spec.matiere} » ({spec.serie}) — la somme des "
+                    f"effectifs par groupe ({total_groupes}) ne correspond pas à l'effectif "
+                    f"total de la spécialité ({spec.effectif}) : "
+                    f"{spec.effectif - total_groupes} candidat(s) non rattaché(s) à un groupe"
+                    f"{f' : {detail}' if detail else ''} — vérifiez leur INE et leurs colonnes "
+                    "« spé A »/« spé B » dans le fichier --groupes.",
+                    file=sys.stderr,
+                )
+
+    autre_resultats = Counter(
+        c.resultat_final for c in cands if classify_resultat(c.resultat_final) == "Autre"
+    )
+    if autre_resultats:
+        print(
+            "  Avertissement : valeurs de « Résultat » non reconnues (classées "
+            f"« Autre ») : {dict(autre_resultats)}",
+            file=sys.stderr,
+        )
+
+    groupes_pour_jury = [("Établissement", cands)] + [(n, series_cands[n]) for n in series_cands]
+    notes_2nd_groupe_delta_stats = {
+        label: compute_notes_2nd_groupe_delta_stats(subset, label) for label, subset in groupes_pour_jury
+    }
+    jury_points_stats = {label: compute_jury_points_stats(subset, label) for label, subset in groupes_pour_jury}
+
+    return Rapport(
+        etablissement=etablissement, session=session,
+        etablissement_stats=etab_stats, series_stats=series_stats,
+        par_specialite=par_specialite,
+        candidats=cands,
+        notes_2nd_groupe_delta_stats=notes_2nd_groupe_delta_stats,
+        jury_points_stats=jury_points_stats,
+        par_specialite_groupes=par_specialite_groupes,
+        philo_stats=philo_stats,
+        grand_oral_stats=grand_oral_stats,
+        philo_stats_par_classe=philo_stats_par_classe,
+    )
+
+
+# --------------------------------------------------------------------------
+# 6. Génération du PDF (ReportLab)
+# --------------------------------------------------------------------------
+
+# Motifs de hachures cycliques utilisés en mode niveaux de gris : deux catégories
+# de luminance proche restent distinguables au tracé, pas seulement à la teinte.
+# Motifs denses (répétés x3) : avec des aplats très clairs (cf. GRAYSCALE_LIGHTEN),
+# c'est la hachure qui porte l'essentiel de la distinction entre catégories.
+HATCH_PATTERNS = ["", "///", "xxx", "...", "\\\\\\", "ooo", "+++", "---"]
+
+# Gris (et non noir pur) pour les contours/hachures en mode niveaux de gris : le
+# noir plein, cumulé aux hachures, donnait un rendu très chargé à l'impression.
+GRAYSCALE_LINE_COLOR = "#595959"
+
+
+def _finalize_chart(fig):
+    """Exporte la figure en PDF vectoriel (via le moteur PDF natif de matplotlib,
+    qui gère nativement les hachures — contrairement à un export SVG rouvert
+    ensuite par une bibliothèque tierce) puis referme la ressource matplotlib.
+    Un graphique de type camembert/histogramme pèse ainsi quelques dizaines de Ko
+    au lieu de plusieurs centaines en PNG, sans aucune perte de netteté."""
+    import matplotlib.pyplot as plt
+    buf = io.BytesIO()
+    fig.savefig(buf, format="pdf", bbox_inches="tight")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def make_pie_chart(labels, values, title, color_map, explode_set=None, grayscale=False) -> io.BytesIO:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pairs = [(l, v) for l, v in zip(labels, values) if v > 0]
+    if not pairs:
+        pairs = [("Aucune donnée", 1)]
+        color_map = {"Aucune donnée": "#e5e7eb"}
+        explode_set = set()
+
+    labels, values = zip(*pairs)
+    total = sum(values)
+    colors = [color_map.get(l, "#9ca3af") for l in labels]
+    if grayscale:
+        colors = [to_grayscale_hex(c) for c in colors]
+    explode = [0.08 if explode_set and l in explode_set else 0 for l in labels]
+
+    fig, ax = plt.subplots(figsize=(5.3, 6.2))
+
+    # Position fixe de la tarte (au lieu de fig.tight_layout(), qui rétrécit
+    # l'axe — donc la tarte — pour laisser de la place à une légende plus haute
+    # dès qu'il y a beaucoup d'entrées) : la tarte garde ainsi toujours la même
+    # taille, et c'est l'image exportée qui s'agrandit verticalement (via
+    # bbox_inches="tight" sur une légende qui déborde du canevas) pour accueillir
+    # une légende à plus de 3-4 entrées.
+    ax.set_position([0.02, 0.24, 0.96, 0.68])
+
+    # Aucun texte sur la tarte elle-même (illisible dès que les parts sont petites
+    # ou nombreuses) : effectif et pourcentage sont uniquement dans la légende.
+    wedges, _texts = ax.pie(
+        values, labels=None, explode=explode,
+        colors=colors, startangle=90,
+        wedgeprops={"edgecolor": "white", "linewidth": 1.5},
+    )
+    if grayscale:
+        for wedge, hatch in zip(wedges, itertools.cycle(HATCH_PATTERNS)):
+            wedge.set_hatch(hatch)
+            wedge.set_edgecolor(GRAYSCALE_LINE_COLOR)
+    ax.set_title(title, fontsize=12, fontweight="bold", pad=10, wrap=True)
+    ax.axis("equal")
+
+    # ncol=1 : sur 2 colonnes, une légende à plusieurs entrées deviendrait plus
+    # large que la tarte, ce qui l'élargirait sans raison (la hauteur, elle, est
+    # désormais libre de grandir — cf. set_position ci-dessus).
+    ax.legend(
+        wedges, [f"{l} — {v} ({v / total * 100:.1f}%)" for l, v in zip(labels, values)],
+        loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=1,
+        fontsize=11, frameon=False, handlelength=1.1, handleheight=1.1,
+    )
+
+    return _finalize_chart(fig)
+
+
+NOTE_BAND_ORDER = ["Note < 8", "Note 8 à 10", "Note \u2265 10"]
+NOTE_BAND_COLORS = {
+    "Note < 8": "#dc2626",
+    "Note 8 à 10": "#f59e0b",
+    "Note \u2265 10": "#16a34a",
+}
+
+
+def make_note_band_pie(values: list, title: str, grayscale: bool = False) -> io.BytesIO:
+    counts = {"Note < 8": 0, "Note 8 à 10": 0, "Note \u2265 10": 0}
+    for v in values:
+        if v < 8:
+            counts["Note < 8"] += 1
+        elif v < 10:
+            counts["Note 8 à 10"] += 1
+        else:
+            counts["Note \u2265 10"] += 1
+    labels = [l for l in NOTE_BAND_ORDER if counts[l] > 0]
+    vals = [counts[l] for l in labels]
+    return make_pie_chart(labels, vals, title, NOTE_BAND_COLORS, explode_set={"Note < 8"}, grayscale=grayscale)
+
+
+def make_histogram_chart(values: list, title: str, grayscale: bool = False) -> io.BytesIO:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    bin_edges = [0, 4, 6, 8, 10, 12, 14, 16, 18, 20.01]
+    bin_labels = ["0-4", "4-6", "6-8", "8-10", "10-12", "12-14", "14-16", "16-18", "18-20"]
+    counts = [0] * len(bin_labels)
+    for v in values:
+        for i in range(len(bin_edges) - 1):
+            if bin_edges[i] <= v < bin_edges[i + 1]:
+                counts[i] += 1
+                break
+
+    def hatch_for(lbl):
+        if lbl in ("0-4", "4-6", "6-8"):
+            return "///"
+        if lbl in ("8-10",):
+            return "..."
+        return ""
+
+    def color_for(lbl):
+        if lbl in ("0-4", "4-6", "6-8"):
+            hexcolor = "#dc2626"
+        elif lbl in ("8-10",):
+            hexcolor = "#f59e0b"
+        else:
+            hexcolor = "#16a34a"
+        return to_grayscale_hex(hexcolor) if grayscale else hexcolor
+
+    # Même format carré que les camemberts (make_pie_chart) : dans la grille à 2
+    # colonnes de la page spécialité, les deux graphiques occupent alors la même
+    # largeur ET la même hauteur au lieu de laisser un vide sous l'histogramme.
+    fig, ax = plt.subplots(figsize=(5.3, 5.3))
+    bars = ax.bar(bin_labels, counts, color=[color_for(l) for l in bin_labels])
+    if grayscale:
+        for bar, lbl in zip(bars, bin_labels):
+            bar.set_hatch(hatch_for(lbl))
+            bar.set_edgecolor(GRAYSCALE_LINE_COLOR)
+    # wrap=True : cf. commentaire équivalent dans make_pie_chart — le titre inclut
+    # le libellé de la matière, potentiellement long.
+    ax.set_title(title, fontsize=12, fontweight="bold", wrap=True)
+    ax.set_ylabel("Nombre de candidats", fontsize=11)
+    ax.set_xlabel("Note / 20 (épreuve écrite ponctuelle)", fontsize=11)
+    ax.tick_params(axis="both", labelsize=10)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    for b, c in zip(bars, counts):
+        if c:
+            ax.annotate(str(c), (b.get_x() + b.get_width() / 2, c), ha="center", va="bottom", fontsize=10)
+    fig.tight_layout()
+
+    return _finalize_chart(fig)
+
+
+def make_value_distribution_chart(values: list, title: str, xlabel: str,
+                                   grayscale: bool = False, signed: bool = False) -> io.BytesIO:
+    """Répartition d'une série de valeurs numériques discrètes : un bâton par
+    valeur distincte observée, plutôt que des tranches fixes 0-20 (utilisé pour
+    des grandeurs qui ne sont pas des notes et couvrent une plage bien plus
+    petite, comme l'écart de note au 2nd groupe ou les points de jury)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    distinct = sorted(set(values))
+    fmt = "{:+g}" if signed else "{:g}"
+    labels = [fmt.format(v) for v in distinct]
+    counts = [values.count(v) for v in distinct]
+    color = to_grayscale_hex("#1e3a8a") if grayscale else "#1e3a8a"
+
+    # Format large (et non carré comme les camemberts) : ce graphique est seul sur
+    # sa ligne, pas apparié à un autre — l'étaler en largeur reste lisible sans le
+    # rendre inutilement haut.
+    fig, ax = plt.subplots(figsize=(11, 3.5))
+    bars = ax.bar(labels, counts, color=color)
+    if grayscale:
+        for bar in bars:
+            bar.set_hatch("///")
+            bar.set_edgecolor(GRAYSCALE_LINE_COLOR)
+    ax.set_title(title, fontsize=12, fontweight="bold", wrap=True)
+    ax.set_ylabel("Nombre de candidats", fontsize=11)
+    ax.set_xlabel(xlabel, fontsize=11)
+    ax.tick_params(axis="both", labelsize=10)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    for b, c in zip(bars, counts):
+        if c:
+            ax.annotate(str(c), (b.get_x() + b.get_width() / 2, c), ha="center", va="bottom", fontsize=10)
+    fig.tight_layout()
+
+    return _finalize_chart(fig)
+
+
+def make_image_flowable(chart_pdf_buf: io.BytesIO, width_cm: float):
+    """Incruste, en vectoriel (pas de rastérisation), la page PDF produite par
+    matplotlib pour un graphique — via un Form XObject (pdfrw). Contrairement à un
+    export SVG rouvert par une bibliothèque tierce, ceci passe par le moteur PDF
+    natif de matplotlib : les hachures, dégradés et polices sont fidèlement
+    conservés, pour une fraction du poids d'un raster PNG."""
+    from pdfrw import PdfReader
+    from pdfrw.buildxobj import pagexobj
+    from pdfrw.toreportlab import makerl
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Flowable
+
+    page = PdfReader(chart_pdf_buf).pages[0]
+    xobj = pagexobj(page)
+    native_w = float(xobj.BBox[2]) - float(xobj.BBox[0])
+    native_h = float(xobj.BBox[3]) - float(xobj.BBox[1])
+    width = width_cm * cm
+    scale = width / native_w
+    height = native_h * scale
+
+    class VectorChartFlowable(Flowable):
+        def __init__(self):
+            Flowable.__init__(self)
+            self.width = width
+            self.height = height
+
+        def wrap(self, availWidth, availHeight):
+            return self.width, self.height
+
+        def draw(self):
+            self.canv.saveState()
+            self.canv.scale(scale, scale)
+            self.canv.doForm(makerl(self.canv, xobj))
+            self.canv.restoreState()
+
+    return VectorChartFlowable()
+
+
+def chart_grid(buf_list, cols, total_width_cm=17.0):
+    """Place les graphiques dans une grille de `cols` colonnes (plusieurs lignes si
+    besoin) plutôt que tous compressés sur une seule ligne : moins de colonnes veut
+    dire des graphiques plus grands, et la place verticale sinon vide est utilisée."""
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Table
+
+    w_each = total_width_cm / cols
+    imgs = [make_image_flowable(b, w_each - 0.4) for b in buf_list]
+    rows = [imgs[i:i + cols] for i in range(0, len(imgs), cols)]
+    if rows and len(rows[-1]) < cols:
+        rows[-1] = rows[-1] + [""] * (cols - len(rows[-1]))
+    t = Table(rows, colWidths=[w_each * cm] * cols, hAlign="CENTER")
+    return t
+
+
+def build_pdf(rapport: Rapport, out_path: Path, grayscale: bool = False) -> None:
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.pdfgen import canvas as pdfcanvas
+
+    def theme(hexcolor: str) -> str:
+        # Conversion standard (non éclaircie) : seuls les graphiques (hachurés)
+        # ont besoin d'un aplat clair pour rester légers à l'impression.
+        return to_grayscale_hex(hexcolor, lighten=GRAYSCALE_LIGHTEN_STANDARD) if grayscale else hexcolor
+
+    accent_hex = theme("#1e3a8a")
+    zebra_hex = theme("#f2f5fb")
+    grid_hex = theme("#cccccc")
+
+    styles = getSampleStyleSheet()
+    page_title_style = ParagraphStyle("PageTitleFR", parent=styles["Title"], fontSize=19, spaceAfter=4, alignment=TA_CENTER)
+    subtitle_style = ParagraphStyle("SubtitleFR", parent=styles["Normal"], fontSize=11,
+                                     textColor=colors.HexColor("#555555"), alignment=TA_CENTER)
+    section_style = ParagraphStyle("SectionFR", parent=styles["Heading2"], fontSize=15,
+                                    spaceBefore=6, spaceAfter=8, textColor=colors.HexColor(accent_hex))
+    subsection_style = ParagraphStyle("SubsectionFR", parent=styles["Heading3"], fontSize=12,
+                                       spaceBefore=4, spaceAfter=6, textColor=colors.HexColor("#333333"))
+    body_style = styles["BodyText"]
+    cell_header_style = ParagraphStyle("CellHeaderFR", parent=styles["BodyText"], fontSize=9,
+                                        leading=11, fontName="Helvetica-Bold", textColor=colors.white)
+    cell_body_style = ParagraphStyle("CellBodyFR", parent=styles["BodyText"], fontSize=9, leading=11)
+    cover_title_style = ParagraphStyle("CoverTitleFR", parent=styles["Title"], fontSize=30, leading=36,
+                                        alignment=TA_CENTER, textColor=colors.HexColor(accent_hex))
+    cover_etab_style = ParagraphStyle("CoverEtabFR", parent=styles["Title"], fontSize=20, leading=24,
+                                       alignment=TA_CENTER, textColor=colors.black)
+    cover_meta_style = ParagraphStyle("CoverMetaFR", parent=styles["Normal"], fontSize=12, leading=16,
+                                       alignment=TA_CENTER, textColor=colors.HexColor("#555555"))
+
+    doc_title = f"Rapport de résultats du baccalauréat — {rapport.etablissement}"
+
+    doc = SimpleDocTemplate(
+        str(out_path), pagesize=A4,
+        leftMargin=1.5 * cm, rightMargin=1.5 * cm, topMargin=2.0 * cm, bottomMargin=1.6 * cm,
+        title=doc_title,
+    )
+
+    class NumberedCanvas(pdfcanvas.Canvas):
+        """Canvas à deux passes : mémorise chaque page, puis dessine le footer
+        « Page X/Y » une fois le nombre total de pages connu."""
+
+        def __init__(self, *args, **kwargs):
+            pdfcanvas.Canvas.__init__(self, *args, **kwargs)
+            self._saved_page_states = []
+            self._pending_bookmarks = {}  # clé -> numéro de page logique (1-based)
+
+        def register_bookmark(self, key):
+            """Mémorise qu'un repère doit être posé sur la page en cours de
+            construction. On ne peut pas appeler bookmarkPage() tout de suite :
+            cf. save() pour l'explication."""
+            self._pending_bookmarks[key] = self.getPageNumber()
+
+        def showPage(self):
+            self._saved_page_states.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            # bookmarkPage() doit être appelé juste avant le VRAI showPage() de la
+            # page qu'il repère (il référence la page "en cours" via _doc.thisPageRef()).
+            # Comme ce showPage() réel est différé ici (page X/Y à deux passes), la
+            # pose des repères doit l'être aussi, sans quoi ils pointent tous vers la
+            # même page (la première dont le showPage() réel a été exécuté).
+            bookmarks_by_page: dict[int, list[str]] = defaultdict(list)
+            for key, page_no in self._pending_bookmarks.items():
+                bookmarks_by_page[page_no].append(key)
+
+            total_pages = len(self._saved_page_states)
+            for i, state in enumerate(self._saved_page_states, start=1):
+                self.__dict__.update(state)
+                for key in bookmarks_by_page.get(i, []):
+                    self.bookmarkPage(key)
+                self._draw_header_footer(total_pages)
+                pdfcanvas.Canvas.showPage(self)
+            pdfcanvas.Canvas.save(self)
+
+        def _draw_header_footer(self, total_pages):
+            width, height = A4
+            self.saveState()
+            self.setFont("Helvetica-Bold", 9)
+            self.setFillColor(colors.HexColor(accent_hex))
+            self.drawString(1.5 * cm, height - 1.15 * cm, doc_title)
+            self.setStrokeColor(colors.HexColor(grid_hex))
+            self.setLineWidth(0.5)
+            self.line(1.5 * cm, height - 1.4 * cm, width - 1.5 * cm, height - 1.4 * cm)
+            self.setFont("Helvetica", 8)
+            self.setFillColor(colors.HexColor("#555555"))
+            self.drawCentredString(width / 2, 0.9 * cm, f"Page {self.getPageNumber()}/{total_pages}")
+            self.restoreState()
+
+    def stat_table(data, col_widths=None, repeat_rows=0):
+        # Chaque cellule est enveloppée dans un Paragraph pour que le texte revienne
+        # automatiquement à la ligne au lieu de déborder sur la colonne suivante
+        # (utile pour les noms/prénoms longs et les libellés de série).
+        wrapped = [
+            [Paragraph(xml_escape(str(v)), cell_header_style if i == 0 else cell_body_style) for v in row]
+            for i, row in enumerate(data)
+        ]
+        t = Table(wrapped, colWidths=col_widths, hAlign="LEFT", repeatRows=repeat_rows)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(accent_hex)),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor(grid_hex)),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(zebra_hex)]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        return t
+
+    def render_group_page(gs: GroupStats, title: str, subtitle: Optional[str] = None) -> list:
+        elems: list = [Paragraph(title, page_title_style)]
+        if subtitle:
+            elems.append(Paragraph(subtitle, subtitle_style))
+        elems.append(Spacer(1, 0.6 * cm))
+
+        if gs.total == 0:
+            elems.append(Paragraph("Aucun candidat dans ce groupe pour cette session.", body_style))
+            return elems
+
+        admis_f = gs.resultat_counts_final.get("Admis", 0)
+        taux_f = admis_f / gs.total * 100 if gs.total else 0
+
+        resume_rows = [
+            ["Indicateur", "Valeur"],
+            ["Effectif", str(gs.total)],
+            ["Admis dès le 1er groupe", str(gs.resultat_counts_g1.get("Admis", 0))],
+            ["Passe le second groupe", str(gs.resultat_counts_g1.get("Passe le second groupe", 0))],
+            ["Refusé (1er groupe)", str(gs.resultat_counts_g1.get("Refusé", 0))],
+            ["Sans décision finale (1er groupe)", str(gs.resultat_counts_g1.get("Sans décision finale", 0))],
+            ["Rattrapés au 2nd groupe", str(gs.nb_rattrapes)],
+            ["Refusés après 2nd groupe", str(gs.nb_refuses_2nd_groupe)],
+            ["Taux de réussite final", f"{admis_f} / {gs.total} ({taux_f:.1f} %)"],
+        ]
+        if gs.nb_section_europeenne:
+            resume_rows.append(["Dont section européenne", str(gs.nb_section_europeenne)])
+        elems.append(stat_table(resume_rows, col_widths=[10.5 * cm, 5 * cm]))
+        elems.append(Spacer(1, 0.4 * cm))
+
+        labels1 = [l for l in RESULT_ORDER if gs.resultat_counts_g1.get(l, 0) > 0]
+        vals1 = [gs.resultat_counts_g1[l] for l in labels1]
+        buf1 = make_pie_chart(labels1, vals1, "Résultat — 1er groupe", RESULT_COLORS,
+                               explode_set={"Refusé"}, grayscale=grayscale)
+
+        labelsF = [l for l in RESULT_ORDER if gs.resultat_counts_final.get(l, 0) > 0]
+        valsF = [gs.resultat_counts_final[l] for l in labelsF]
+        bufF = make_pie_chart(labelsF, valsF, "Résultat — final", RESULT_COLORS,
+                               explode_set={"Refusé"}, grayscale=grayscale)
+
+        pies = [buf1, bufF]
+        if admis_f:
+            labelsM = [l for l in MENTION_ORDER if gs.mention_counts.get(l, 0) > 0]
+            valsM = [gs.mention_counts[l] for l in labelsM]
+            bufM = make_pie_chart(labelsM, valsM, "Mentions (admis)", MENTION_COLORS, grayscale=grayscale)
+            pies.append(bufM)
+
+        # 2 graphiques par ligne (au lieu de tous compressés sur une seule ligne) :
+        # ils restent grands même quand il y en a 3 (2 sur la 1re ligne, 1 sur la 2e).
+        elems.append(chart_grid(pies, cols=2, total_width_cm=16))
+        return elems
+
+    def render_specialite_page(spec: SpecialiteStats) -> list:
+        serie_courte = SERIE_DISPLAY_SHORT.get(spec.serie, spec.serie)
+        title = f"Spécialité ({serie_courte}) — {spec.matiere}"
+        if spec.groupe:
+            title += f" — {spec.groupe}"
+        elems: list = [Paragraph(title, page_title_style)]
+        elems.append(Spacer(1, 0.6 * cm))
+        rows = [
+            ["Effectif", "Moyenne", "Médiane", "Écart-type", "Min", "Max"],
+            [
+                str(spec.effectif), f"{spec.moyenne:.2f}", f"{spec.mediane:.2f}",
+                f"{spec.ecart_type:.2f}" if spec.ecart_type is not None else "n/a",
+                f"{spec.min:.2f}", f"{spec.max:.2f}",
+            ],
+        ]
+        elems.append(stat_table(rows, col_widths=[2.8 * cm] * 6))
+        elems.append(Spacer(1, 0.4 * cm))
+
+        pie_buf = make_note_band_pie(spec.valeurs, "Réussite à l'épreuve", grayscale=grayscale)
+        hist_buf = make_histogram_chart(spec.valeurs, "Répartition des notes", grayscale=grayscale)
+
+        labels_o = [l for l in SPEC_FINAL_ORDER if spec.outcome_counts.get(l, 0) > 0]
+        vals_o = [spec.outcome_counts[l] for l in labels_o]
+        outcome_buf = make_pie_chart(
+            labels_o, vals_o, "Résultat final (après 2nd groupe)",
+            SPEC_FINAL_COLORS, explode_set={"Refusé"}, grayscale=grayscale,
+        )
+
+        elems.append(chart_grid([pie_buf, hist_buf, outcome_buf], cols=2, total_width_cm=16))
+        return elems
+
+    def render_matiere_stats_page(stats_par_serie: dict, title: str, stats_par_classe: Optional[dict] = None) -> list:
+        """Page pour une matière commune hors spécialité (Philosophie, Grand oral) :
+        un tableau comparatif établissement/séries, puis une paire de graphiques
+        (réussite + répartition) par série — à la suite, sans saut de page forcé
+        entre chaque série (le flux continue naturellement sur la page suivante
+        si le contenu déborde). stats_par_classe (optionnel, ex. Philosophie)
+        ajoute un découpage par classe au sein de chaque série ; une série avec
+        une seule classe n'affiche pas ce détail (la ligne « Série » dit déjà tout)."""
+        elems: list = [Paragraph(title, page_title_style)]
+        elems.append(Spacer(1, 0.6 * cm))
+
+        ordre_labels = ["Établissement"] + SERIES_ORDER
+        if "Autre" in stats_par_serie:
+            ordre_labels.append("Autre")
+        header_label = "Série / Classe" if stats_par_classe else "Série"
+        rows = [[header_label, "Effectif", "Moyenne", "Médiane", "Écart-type", "Min", "Max"]]
+        for label in ordre_labels:
+            display_label = SERIE_DISPLAY_SHORT.get(label, label)
+            s = stats_par_serie.get(label)
+            if s is None:
+                rows.append([display_label, "0", "n/a", "n/a", "n/a", "n/a", "n/a"])
+            else:
+                rows.append([
+                    display_label, str(s.effectif), f"{s.moyenne:.2f}", f"{s.mediane:.2f}",
+                    f"{s.ecart_type:.2f}" if s.ecart_type is not None else "n/a",
+                    f"{s.min:.2f}", f"{s.max:.2f}",
+                ])
+            classes = (stats_par_classe or {}).get(label, {})
+            if len(classes) > 1:
+                for classe_name, cs in classes.items():
+                    rows.append([
+                        f"  – {classe_name}", str(cs.effectif), f"{cs.moyenne:.2f}", f"{cs.mediane:.2f}",
+                        f"{cs.ecart_type:.2f}" if cs.ecart_type is not None else "n/a",
+                        f"{cs.min:.2f}", f"{cs.max:.2f}",
+                    ])
+        elems.append(stat_table(
+            rows, col_widths=[4 * cm, 2.3 * cm, 2.3 * cm, 2.3 * cm, 2.3 * cm, 2 * cm, 2 * cm], repeat_rows=1,
+        ))
+        elems.append(Spacer(1, 0.5 * cm))
+
+        for serie_name in SERIES_ORDER:
+            s = stats_par_serie.get(serie_name)
+            if s is None or not s.valeurs:
+                continue
+            serie_courte = SERIE_DISPLAY_SHORT.get(serie_name, serie_name)
+            pie_buf = make_note_band_pie(s.valeurs, "Réussite à l'épreuve", grayscale=grayscale)
+            hist_buf = make_histogram_chart(s.valeurs, "Répartition des notes", grayscale=grayscale)
+            # KeepTogether : le titre de la série ne doit jamais se retrouver seul
+            # en bas de page, séparé de ses graphiques par un saut de page.
+            elems.append(KeepTogether([
+                Paragraph(serie_courte, section_style),
+                chart_grid([pie_buf, hist_buf], cols=2, total_width_cm=16),
+            ]))
+            elems.append(Spacer(1, 0.3 * cm))
+
+            # Une seule classe dans la série : les graphiques ci-dessus la couvrent
+            # déjà entièrement, pas de doublon.
+            classes = (stats_par_classe or {}).get(serie_name, {})
+            if len(classes) > 1:
+                for classe_name, cs in classes.items():
+                    if not cs.valeurs:
+                        continue
+                    pie_c = make_note_band_pie(cs.valeurs, "Réussite à l'épreuve", grayscale=grayscale)
+                    hist_c = make_histogram_chart(cs.valeurs, "Répartition des notes", grayscale=grayscale)
+                    elems.append(KeepTogether([
+                        Paragraph(f"{serie_courte} — {classe_name}", subsection_style),
+                        chart_grid([pie_c, hist_c], cols=2, total_width_cm=16),
+                    ]))
+                    elems.append(Spacer(1, 0.25 * cm))
+        return elems
+
+    def render_jury_stats_page(rapport: Rapport) -> list:
+        elems: list = [Paragraph("Statistiques complémentaires — 2nd groupe", page_title_style)]
+        elems.append(Spacer(1, 0.5 * cm))
+
+        ordre_labels = ["Établissement"] + SERIES_ORDER
+        if "Autre" in rapport.jury_points_stats:
+            ordre_labels.append("Autre")
+        col_widths = [3 * cm, 2.5 * cm, 2.5 * cm, 2.5 * cm, 2.5 * cm, 2 * cm, 2 * cm]
+
+        def to_rows(stats_dict, signed, effectif_header="Effectif"):
+            rows = [["Série", effectif_header, "Moyenne", "Médiane", "Écart-type", "Min", "Max"]]
+            fmt = "{:+.2f}" if signed else "{:.2f}"
+            for label in ordre_labels:
+                display_label = SERIE_DISPLAY_SHORT.get(label, label)
+                s = stats_dict.get(label)
+                if s is None:
+                    rows.append([display_label, "0", "n/a", "n/a", "n/a", "n/a", "n/a"])
+                else:
+                    rows.append([
+                        display_label, str(s.effectif), fmt.format(s.moyenne), fmt.format(s.mediane),
+                        f"{s.ecart_type:.2f}" if s.ecart_type is not None else "n/a",
+                        fmt.format(s.min), fmt.format(s.max),
+                    ])
+            return rows
+
+        elems.append(Paragraph(
+            "Écart de note dû aux oraux de contrôle du 2nd groupe (une note par matière repassée "
+            "à l'oral ; delta = note 2nd groupe − note 1er groupe pour cette matière)",
+            body_style,
+        ))
+        elems.append(Spacer(1, 0.2 * cm))
+        elems.append(stat_table(
+            to_rows(rapport.notes_2nd_groupe_delta_stats, signed=True, effectif_header="Nb notes"),
+            col_widths=col_widths,
+        ))
+
+        etab_deltas = rapport.notes_2nd_groupe_delta_stats.get("Établissement")
+        if etab_deltas and etab_deltas.valeurs:
+            elems.append(Spacer(1, 0.5 * cm))
+            deltas_buf = make_value_distribution_chart(
+                etab_deltas.valeurs, "Répartition de l'écart de note (établissement)",
+                "Écart de note (points)", grayscale=grayscale, signed=True,
+            )
+            elems.append(chart_grid([deltas_buf], cols=1, total_width_cm=17))
+        elems.append(Spacer(1, 0.7 * cm))
+
+        elems.append(Paragraph(
+            "Points de jury attribués (valeur finale : 2nd groupe si présenté, sinon 1er groupe)",
+            body_style,
+        ))
+        elems.append(Spacer(1, 0.2 * cm))
+        elems.append(stat_table(to_rows(rapport.jury_points_stats, signed=False), col_widths=col_widths))
+        return elems
+
+    def render_liste_resultats(cands: list) -> list:
+        elems: list = [Paragraph("Liste des résultats — tous candidats", page_title_style)]
+        elems.append(Paragraph(
+            f"Triée par division, nom, prénom — {len(cands)} candidat(s).", subtitle_style,
+        ))
+        elems.append(Spacer(1, 0.5 * cm))
+
+        def format_notes_spe(c: Candidat) -> str:
+            if not c.notes_g1:
+                return "—"
+            return " / ".join(f"{matiere} : {note:.1f}" for matiere, note in c.notes_g1.items())
+
+        def format_ecart_2nd_groupe(c: Candidat) -> str:
+            if not c.a_passe_2nd_groupe:
+                return "—"
+            deltas = [
+                (matiere, note_g2 - c.notes_g1[matiere])
+                for matiere, note_g2 in c.notes_g2.items()
+                if matiere in c.notes_g1
+            ]
+            # Philosophie (matière commune, hors spécialité) peut aussi être
+            # repassée à l'oral de 2nd groupe.
+            if c.note_philo_g1 is not None and c.note_philo_g2 is not None:
+                deltas.append(("Philosophie", c.note_philo_g2 - c.note_philo_g1))
+            if not deltas:
+                return "2nd groupe"
+            return " / ".join(f"{matiere} : {delta:+.1f}" for matiere, delta in deltas)
+
+        ordered = sorted(cands, key=lambda c: (c.classe, c.nom, c.prenom))
+        rows = [["Division", "Nom", "Prénom", "Décision finale", "Note(s) écrit spé.", "Écart 2nd groupe"]]
+        for c in ordered:
+            rows.append([
+                c.classe, c.nom, c.prenom, format_decision_finale(c.resultat_final),
+                format_notes_spe(c), format_ecart_2nd_groupe(c),
+            ])
+        elems.append(stat_table(
+            rows, col_widths=[2.0 * cm, 3.8 * cm, 3.6 * cm, 3.0 * cm, 3.0 * cm, 2.6 * cm], repeat_rows=1,
+        ))
+        return elems
+
+    def render_title_page() -> list:
+        elems: list = [Spacer(1, 7 * cm)]
+        elems.append(Paragraph("Rapport de résultats du baccalauréat", cover_title_style))
+        elems.append(Spacer(1, 0.9 * cm))
+        elems.append(Paragraph(rapport.etablissement, cover_etab_style))
+        elems.append(Spacer(1, 0.3 * cm))
+        elems.append(Paragraph(f"Session {rapport.session}", cover_meta_style))
+        elems.append(Spacer(1, 2.5 * cm))
+        return elems
+
+    def render_sommaire(toc_entries: list) -> list:
+        elems: list = [Paragraph("Sommaire", page_title_style)]
+        elems.append(Spacer(1, 0.5 * cm))
+        rows = [
+            [
+                Paragraph(f'<link href="#{key}">{xml_escape(label)}</link>', cell_body_style),
+                Paragraph(str(page), cell_body_style),
+            ]
+            for label, page, key in toc_entries
+        ]
+        t = Table(rows, colWidths=[14 * cm, 2 * cm], hAlign="CENTER")
+        t.setStyle(TableStyle([
+            ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor(grid_hex)),
+        ]))
+        elems.append(t)
+        return elems
+
+    def make_bookmark(key: str):
+        """Flowable invisible qui marque la page courante d'un repère nommé, pour
+        que le sommaire puisse y créer un lien interne cliquable (même police/
+        style : <link> ne change ni la couleur ni le soulignement du texte)."""
+        from reportlab.platypus import Flowable
+
+        class _Bookmark(Flowable):
+            def __init__(self):
+                Flowable.__init__(self)
+                self.width = 0
+                self.height = 0
+
+            def wrap(self, availWidth, availHeight):
+                return 0, 0
+
+            def draw(self):
+                self.canv.register_bookmark(key)
+
+        return _Bookmark()
+
+    # Table des matières : (label, clé de repère), dans l'ordre d'apparition du
+    # contenu. Certaines sections (matières hors spécialité, notamment) peuvent
+    # déborder sur plusieurs pages selon le nombre de séries à tracer, ce qui rend
+    # tout calcul a priori du numéro de page peu fiable — le document est donc
+    # construit en deux passes : une première passe jetée (numéros provisoires)
+    # pour apprendre les vrais numéros de page via les repères posés par
+    # NumberedCanvas, puis la passe finale avec le sommaire correctement rempli.
+    toc_meta = [(f"Établissement — {rapport.etablissement}", "toc0")]
+
+    for i, serie_name in enumerate(SERIES_ORDER):
+        toc_meta.append((f"Série — {serie_name}", f"toc-serie{i}"))
+
+    if rapport.philo_stats.get("Établissement") is not None:
+        toc_meta.append(("Philosophie", "toc-philo"))
+
+    if rapport.grand_oral_stats.get("Établissement") is not None:
+        toc_meta.append(("Grand oral", "toc-grandoral"))
+
+    for i, spec in enumerate(rapport.par_specialite):
+        serie_courte = SERIE_DISPLAY_SHORT.get(spec.serie, spec.serie)
+        toc_meta.append((f"Spécialité ({serie_courte}) — {spec.matiere}", f"toc-spec{i}"))
+        for j, g in enumerate([s for s in rapport.par_specialite_groupes if s.matiere == spec.matiere]):
+            toc_meta.append((
+                f"Spécialité ({serie_courte}) — {spec.matiere} — {g.groupe}", f"toc-spec{i}-{j}",
+            ))
+
+    toc_meta.append(("Statistiques complémentaires — 2nd groupe", "toc-jury"))
+    toc_meta.append(("Liste des résultats — tous candidats", "toc-liste"))
+
+    def build_content_story() -> list:
+        """Construit le contenu du rapport (hors couverture et sommaire), avec un
+        repère posé en tête de chaque section, dans le même ordre que toc_meta."""
+        keys = iter(key for _, key in toc_meta)
+        content: list = []
+
+        content.append(make_bookmark(next(keys)))
+        content += render_group_page(
+            rapport.etablissement_stats, title=f"Établissement — {rapport.etablissement}",
+        )
+        content.append(PageBreak())
+
+        for serie_name in SERIES_ORDER:
+            gs = rapport.series_stats.get(
+                serie_name, GroupStats(serie_name, 0, Counter(), Counter(), Counter(), 0, 0, 0),
+            )
+            content.append(make_bookmark(next(keys)))
+            content += render_group_page(gs, title=f"Série — {serie_name}")
+            content.append(PageBreak())
+
+        # Matières communes hors spécialité (Philosophie, Grand oral), en tête de la
+        # section spécialités : une seule page par matière (tableau établissement/
+        # séries + une paire de graphiques par série, à la suite sans saut de page
+        # forcé — le contenu déborde naturellement si besoin).
+        if rapport.philo_stats.get("Établissement") is not None:
+            content.append(make_bookmark(next(keys)))
+            content += render_matiere_stats_page(
+                rapport.philo_stats, title="Philosophie", stats_par_classe=rapport.philo_stats_par_classe,
+            )
+            content.append(PageBreak())
+
+        if rapport.grand_oral_stats.get("Établissement") is not None:
+            content.append(make_bookmark(next(keys)))
+            content += render_matiere_stats_page(rapport.grand_oral_stats, title="Grand oral")
+            content.append(PageBreak())
+
+        # Pages spécialités (toutes séries), avec sous-pages par groupe de spé si le
+        # fichier --groupes en identifie plusieurs pour cette spécialité.
+        for spec in rapport.par_specialite:
+            content.append(make_bookmark(next(keys)))
+            content += render_specialite_page(spec)
+            content.append(PageBreak())
+            for g in [s for s in rapport.par_specialite_groupes if s.matiere == spec.matiere]:
+                content.append(make_bookmark(next(keys)))
+                content += render_specialite_page(g)
+                content.append(PageBreak())
+
+        # Statistiques complémentaires : écarts de points jury 1er/2nd groupe + points jury attribués
+        content.append(make_bookmark(next(keys)))
+        content += render_jury_stats_page(rapport)
+        content.append(PageBreak())
+
+        # Liste de tous les candidats (division, nom, prénom, décision finale)
+        content.append(make_bookmark(next(keys)))
+        content += render_liste_resultats(rapport.candidats)
+
+        if content and isinstance(content[-1], PageBreak):
+            content.pop()
+        return content
+
+    def build_full_story(sommaire_entries: list) -> list:
+        s = render_title_page()
+        s.append(PageBreak())
+        s += render_sommaire(sommaire_entries)
+        s.append(PageBreak())
+        s += build_content_story()
+        return s
+
+    # Passe 1 (jetée) : numéros de page provisoires, juste pour apprendre les
+    # vrais numéros de page via les repères posés par NumberedCanvas.
+    canvas_holder: list = []
+
+    def make_canvas(*args, **kwargs):
+        c = NumberedCanvas(*args, **kwargs)
+        canvas_holder.append(c)
+        return c
+
+    placeholder_entries = [(label, 0, key) for label, key in toc_meta]
+    dummy_doc = SimpleDocTemplate(
+        io.BytesIO(), pagesize=A4,
+        leftMargin=1.5 * cm, rightMargin=1.5 * cm, topMargin=2.0 * cm, bottomMargin=1.6 * cm,
+        title=doc_title,
+    )
+    dummy_doc.build(build_full_story(placeholder_entries), canvasmaker=make_canvas)
+    real_pages = canvas_holder[0]._pending_bookmarks
+
+    # Passe 2 (finale) : sommaire avec les vrais numéros de page.
+    final_entries = [(label, real_pages.get(key, 0), key) for label, key in toc_meta]
+    doc.build(build_full_story(final_entries), canvasmaker=NumberedCanvas)
+
+
+# --------------------------------------------------------------------------
+# 7. CLI
+# --------------------------------------------------------------------------
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Génère un rapport PDF de statistiques de résultats du baccalauréat "
+                    "(1 page établissement + 1 page par série + 1 page par spécialité, toutes "
+                    "séries confondues) à partir de deux exports Cyclades (1er groupe / 2nd groupe).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("groupe1", type=Path, help="CSV export « Session normale 1er groupe »")
+    parser.add_argument("groupe2", type=Path, help="CSV export « Session normale 2nd groupe »")
+    parser.add_argument("-o", "--out", type=Path, default=Path("rapport_bac.pdf"),
+                         help="Chemin du PDF de sortie")
+    parser.add_argument("--etablissement", default=None,
+                         help="Nom affiché sur le rapport (par défaut : détecté automatiquement "
+                              "depuis la colonne « Libellé Etablissement » du CSV)")
+    parser.add_argument("--session", default=str(datetime.now().year), help="Session (ex : 2026)")
+    parser.add_argument("--grayscale", "--niveaux-de-gris", action="store_true",
+                         help="Rendu en niveaux de gris (couleurs + hachures), pour une impression "
+                              "laser monochrome fidèle")
+    parser.add_argument("--groupes", type=Path, default=None,
+                         help="Fichier CSV optionnel des groupes-élèves (colonnes « Numéro national », "
+                              "« spé A », « spé B »), pour ajouter des pages de résultats par groupe de "
+                              "spécialité en série Générale (ex. « TspeA_HLP ») et par classe pour les "
+                              "séries technologiques")
+    args = parser.parse_args(argv)
+
+    for p in (args.groupe1, args.groupe2):
+        if not p.exists():
+            print(f"Erreur : fichier introuvable : {p}", file=sys.stderr)
+            return 1
+    if args.groupes is not None and not args.groupes.exists():
+        print(f"Erreur : fichier introuvable : {args.groupes}", file=sys.stderr)
+        return 1
+
+    print(f"Lecture de {args.groupe1} ...")
+    headers1, rows1 = load_cyclades_csv(args.groupe1)
+    print(f"  {len(rows1)} lignes, {len(headers1)} colonnes détectées.")
+
+    print(f"Lecture de {args.groupe2} ...")
+    headers2, rows2 = load_cyclades_csv(args.groupe2)
+    print(f"  {len(rows2)} lignes, {len(headers2)} colonnes détectées.")
+
+    candidats, registry1 = build_candidats(headers1, rows1)
+    print(f"  {len(registry1)} spécialités/épreuves ponctuelles identifiées dans le 1er groupe.")
+    merge_2nd_groupe(candidats, headers2, rows2)
+
+    etablissement = args.etablissement or detect_etablissement(headers1, rows1) or "Établissement"
+    if not args.etablissement:
+        print(f"  Établissement détecté automatiquement : {etablissement}")
+
+    groupes_raw = None
+    if args.groupes is not None:
+        print(f"Lecture de {args.groupes} ...")
+        headers_g, rows_g = load_groupes_csv(args.groupes)
+        print(f"  {len(rows_g)} lignes, {len(headers_g)} colonnes détectées.")
+        groupes_raw = (headers_g, rows_g)
+
+    rapport = compute_rapport(candidats, etablissement, args.session, groupes_raw=groupes_raw)
+
+    print(f"Génération du PDF : {args.out} ...")
+    build_pdf(rapport, args.out, grayscale=args.grayscale)
+    print("Terminé.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
